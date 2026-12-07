@@ -4,6 +4,7 @@ const { WebSocketServer, WebSocket } = require('ws');
 const PORT = process.env.PORT || 8080;
 const HEARTBEAT_MS = 25_000;
 const ROOM_GRACE_MS = 5 * 60_000;
+const MAX_MEMBERS_PER_ROOM = 250;
 
 const rooms = new Map();
 
@@ -15,6 +16,27 @@ function generateRoomCode() {
   return code;
 }
 
+function allocateSlot(room) {
+  for (let s = 1; s <= MAX_MEMBERS_PER_ROOM; s++) {
+    if (!room.members.has(s)) return s;
+  }
+  return null;
+}
+
+function makeUniqueName(room, rawName, excludeSlot = null) {
+  const base = String(rawName || '').trim().replace(/\s+/g, ' ').slice(0, 20) || 'Thành viên';
+  const existingNames = new Set();
+  for (const [slot, info] of room.members.entries()) {
+    if (slot !== excludeSlot) {
+      existingNames.add(info.name.toLowerCase());
+    }
+  }
+  if (!existingNames.has(base.toLowerCase())) return base;
+  let idx = 2;
+  while (existingNames.has(`${base} ${idx}`.toLowerCase())) idx++;
+  return `${base} ${idx}`;
+}
+
 function sendJson(ws, payload) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(payload));
@@ -24,10 +46,12 @@ function sendJson(ws, payload) {
 function broadcastRoomState(roomCode) {
   const room = rooms.get(roomCode);
   if (!room) return;
-  const activeSlots = Array.from(room.members.keys()).sort((a, b) => a - b);
-  const msg = JSON.stringify({ type: 'room_state', roomCode, activeSlots });
-  for (const client of room.members.values()) {
-    if (client.readyState === WebSocket.OPEN) client.send(msg);
+  const members = Array.from(room.members.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([slot, info]) => ({ slot, name: info.name }));
+  const msg = JSON.stringify({ type: 'room_state', roomCode, members });
+  for (const info of room.members.values()) {
+    if (info.ws.readyState === WebSocket.OPEN) info.ws.send(msg);
   }
 }
 
@@ -36,7 +60,7 @@ function leaveCurrentRoom(ws) {
   if (!roomCode || !slot) return;
 
   const room = rooms.get(roomCode);
-  if (room && room.members.get(slot) === ws) {
+  if (room && room.members.get(slot)?.ws === ws) {
     room.members.delete(slot);
     broadcastRoomState(roomCode);
 
@@ -51,17 +75,16 @@ function leaveCurrentRoom(ws) {
   ws.meta.slot = null;
 }
 
-// Cổng HTTP kiểm tra trạng thái để máy chủ trên mạng (Render) luôn báo Live
 const server = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-  res.end('Bo Dam Doan Xe Server dang hoat dong');
+  res.end('Bo Dam Doan Xe Server V2 dang hoat dong');
 });
 
 const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
 
 wss.on('connection', (ws) => {
   ws.isAlive = true;
-  ws.meta = { roomCode: null, slot: null, deviceId: null };
+  ws.meta = { roomCode: null, slot: null, name: null, deviceId: null };
 
   ws.on('pong', () => {
     ws.isAlive = true;
@@ -81,15 +104,15 @@ wss.on('connection', (ws) => {
       const targetSlot = buf.readUInt8(2);
 
       if (targetSlot === 0) {
-        for (const [memberSlot, client] of room.members.entries()) {
-          if (memberSlot !== slot && client.readyState === WebSocket.OPEN) {
-            client.send(buf, { binary: true });
+        for (const [memberSlot, info] of room.members.entries()) {
+          if (memberSlot !== slot && info.ws.readyState === WebSocket.OPEN) {
+            info.ws.send(buf, { binary: true });
           }
         }
       } else {
-        const targetClient = room.members.get(targetSlot);
-        if (targetClient && targetClient.readyState === WebSocket.OPEN) {
-          targetClient.send(buf, { binary: true });
+        const targetInfo = room.members.get(targetSlot);
+        if (targetInfo && targetInfo.ws.readyState === WebSocket.OPEN) {
+          targetInfo.ws.send(buf, { binary: true });
         } else {
           sendJson(ws, { type: 'target_offline', targetSlot });
         }
@@ -107,31 +130,21 @@ wss.on('connection', (ws) => {
     if (msg.type === 'create_room') {
       leaveCurrentRoom(ws);
       const code = generateRoomCode();
-      const slot = Number(msg.slot) || 1;
-      const room = { members: new Map([[slot, ws]]), cleanupTimer: null };
+      const slot = 1;
+      const room = { members: new Map(), cleanupTimer: null };
+      const name = makeUniqueName(room, msg.name);
+      room.members.set(slot, { ws, name, deviceId: msg.deviceId || null });
       rooms.set(code, room);
-      ws.meta = { roomCode: code, slot, deviceId: msg.deviceId || null };
-      sendJson(ws, { type: 'joined', roomCode: code, slot });
+      ws.meta = { roomCode: code, slot, name, deviceId: msg.deviceId || null };
+      sendJson(ws, { type: 'joined', roomCode: code, slot, name });
       broadcastRoomState(code);
       return;
     }
 
     if (msg.type === 'join_room') {
       const code = String(msg.roomCode || '').trim();
-      const slot = Number(msg.slot);
       const room = rooms.get(code);
-
       if (!room) return sendJson(ws, { type: 'error', reason: 'ROOM_NOT_FOUND' });
-      if (!slot || slot < 1 || slot > 8) return sendJson(ws, { type: 'error', reason: 'INVALID_SLOT' });
-
-      const existing = room.members.get(slot);
-      if (existing && existing !== ws && existing.readyState === WebSocket.OPEN) {
-        if (msg.deviceId && existing.meta.deviceId === msg.deviceId) {
-          existing.terminate();
-        } else {
-          return sendJson(ws, { type: 'error', reason: 'SLOT_TAKEN' });
-        }
-      }
 
       if (room.cleanupTimer) {
         clearTimeout(room.cleanupTimer);
@@ -139,9 +152,32 @@ wss.on('connection', (ws) => {
       }
 
       leaveCurrentRoom(ws);
-      room.members.set(slot, ws);
-      ws.meta = { roomCode: code, slot, deviceId: msg.deviceId || null };
-      sendJson(ws, { type: 'joined', roomCode: code, slot });
+
+      // Nếu cùng 1 máy bị rớt sóng nối lại -> giữ nguyên số vị trí cũ
+      let slot = null;
+      if (msg.deviceId) {
+        for (const [existingSlot, info] of room.members.entries()) {
+          if (info.deviceId === msg.deviceId) {
+            slot = existingSlot;
+            if (info.ws !== ws && info.ws.readyState === WebSocket.OPEN) {
+              info.ws.terminate();
+            }
+            break;
+          }
+        }
+      }
+
+      if (slot === null) {
+        slot = allocateSlot(room);
+      }
+      if (slot === null) {
+        return sendJson(ws, { type: 'error', reason: 'ROOM_FULL' });
+      }
+
+      const name = makeUniqueName(room, msg.name, slot);
+      room.members.set(slot, { ws, name, deviceId: msg.deviceId || null });
+      ws.meta = { roomCode: code, slot, name, deviceId: msg.deviceId || null };
+      sendJson(ws, { type: 'joined', roomCode: code, slot, name });
       broadcastRoomState(code);
       return;
     }
@@ -168,5 +204,5 @@ setInterval(() => {
 }, HEARTBEAT_MS);
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Intercom Relay Server đang chạy tại cổng ${PORT}`);
+  console.log(`Intercom Relay Server V2 đang chạy tại cổng ${PORT}`);
 });
